@@ -325,6 +325,16 @@
       tab-size: 2;
     }
 
+    /* ── Limite de lignes (sous l'éditeur) ───────────────────── */
+    .editor-footer {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 10px;
+      border-top: 1px solid var(--border);
+      background: var(--surface2);
+    }
+
     /* ── Status bar ──────────────────────────────────────────── */
     .status-bar {
       border-radius: var(--radius);
@@ -357,6 +367,77 @@
 
     .results-block { padding: 12px 14px 14px; border-bottom: 1px solid var(--border); }
     .results-block:last-child { border-bottom: none; }
+
+    /* ── Onglets de résultats ────────────────────────────────── */
+    .results-tabs {
+      position: sticky;
+      top: 0;
+      z-index: 2;
+      display: flex;
+      gap: 2px;
+      overflow-x: auto;
+      padding: 6px 8px 0;
+      background: var(--surface2);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .results-tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      margin-bottom: -1px;
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: 6px 6px 0 0;
+      font-family: var(--sans);
+      font-size: 0.75rem;
+      font-weight: 600;
+      color: var(--text2);
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.15s, color 0.15s;
+    }
+    .results-tab:hover { background: var(--border); color: var(--text); }
+    .results-tab.active,
+    .results-tab.active:hover {
+      background: var(--surface);
+      border-color: var(--border);
+      border-bottom-color: var(--surface);
+      color: var(--text);
+    }
+    .results-tab.err { color: var(--red-txt); }
+
+    .tab-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--border2);
+      flex-shrink: 0;
+    }
+    .results-tab.ok  .tab-dot { background: var(--green); }
+    .results-tab.err .tab-dot { background: var(--red-txt); }
+    .results-tab.pending .tab-dot { animation: tab-pulse 0.9s ease-in-out infinite; }
+    @keyframes tab-pulse { 50% { opacity: 0.3; } }
+
+    .tab-count {
+      font-weight: 400;
+      color: var(--text3);
+    }
+
+    .results-pending {
+      padding: 12px 14px;
+      font-size: 0.78rem;
+      color: var(--text3);
+      font-style: italic;
+    }
+
+    .results-truncated {
+      margin-top: 8px;
+      font-size: 0.72rem;
+      color: var(--text3);
+      font-style: italic;
+    }
 
     .results-label {
       display: flex;
@@ -647,6 +728,15 @@
 SELECT *
 FROM customers
 LIMIT 10;"></textarea>
+        <div class="editor-footer">
+          <label class="toolbar-label" for="row-limit" id="lbl-row-limit">Lignes max. en sortie</label>
+          <select class="schema-select" id="row-limit" onchange="onRowLimitChange()">
+            <option value="100" selected>100</option>
+            <option value="500">500</option>
+            <option value="1000">1000</option>
+            <option value="0" id="opt-no-limit">Sans limite</option>
+          </select>
+        </div>
       </div>
 
       <!-- Status bar -->
@@ -680,6 +770,7 @@ LIMIT 10;"></textarea>
   var configured = !SUPABASE_URL.includes('VOTRE_ID');
   var currentLang = 'fr';
   var currentSchema = 'boutique';
+  var rowLimit = 100;   // 0 = sans limite
 
   /* ── Session anonyme & programme ───────────────────────── */
   // SESSION_ID : réutilisé si déjà présent dans sessionStorage,
@@ -772,7 +863,10 @@ LIMIT 10;"></textarea>
       legalHref:    'mentions-legales.html',
       placeholder:  '-- Écrivez vos requêtes SQL ici\n-- Les commentaires (--) sont supportés\n-- Ctrl+Entrée pour exécuter\n\nSELECT *\nFROM customers\nLIMIT 10;',
       langLabel: 'Sélectionner la langue',
-      csvBtn:    'Télécharger CSV'
+      csvBtn:    'Télécharger CSV',
+      maxRows:   'Lignes max. en sortie',
+      noLimit:   'Sans limite',
+      truncated: function(o) { return 'Affichage limité aux ' + o.shown + ' premières lignes sur ' + o.total + '. Le CSV contient toutes les lignes.'; }
     },
     en: {
       execute:      'Run',
@@ -789,7 +883,10 @@ LIMIT 10;"></textarea>
       legalHref:    'legal-notice.html',
       placeholder:  '-- Write your SQL queries here\n-- Comments (--) are supported\n-- Ctrl+Enter to run\n\nSELECT *\nFROM customers\nLIMIT 10;',
       langLabel: 'Select language',
-      csvBtn:    'Download CSV'
+      csvBtn:    'Download CSV',
+      maxRows:   'Max output rows',
+      noLimit:   'No limit',
+      truncated: function(o) { return 'Showing the first ' + o.shown + ' of ' + o.total + ' rows. The CSV includes all rows.'; }
     }
   };
 
@@ -811,6 +908,21 @@ LIMIT 10;"></textarea>
     document.getElementById('sql-input').placeholder = t('placeholder');
     document.getElementById('footer-legal-link').textContent = t('legalLink');
     document.getElementById('footer-legal-link').href = t('legalHref');
+    document.getElementById('lbl-row-limit').textContent = t('maxRows');
+    document.getElementById('opt-no-limit').textContent = t('noLimit');
+  }
+
+  /* ── Limite de lignes en sortie ────────────────────────── */
+  function onRowLimitChange() {
+    rowLimit = parseInt(document.getElementById('row-limit').value, 10) || 0;
+  }
+
+  // Le serveur ajoute « LIMIT 100 » si la requête ne contient pas « limit ».
+  // On ajoute donc nous-mêmes la limite choisie (ou LIMIT ALL = sans limite)
+  // quand l'étudiant n'a pas écrit de LIMIT ; sinon la requête est envoyée telle quelle.
+  function applyRowLimit(query) {
+    if (query.toLowerCase().indexOf('limit') !== -1) return query;
+    return query + (rowLimit > 0 ? ' LIMIT ' + rowLimit : ' LIMIT ALL');
   }
 
   /* ── Schema / DB selectors ─────────────────────────────── */
@@ -1008,13 +1120,77 @@ LIMIT 10;"></textarea>
 
     document.getElementById('hint-time').textContent = '';
 
+    /* ── Onglets : un onglet par requête (si plusieurs requêtes) ── */
+    var multi  = queries.length > 1;
+    var tabs   = [];
+    var panels = [];
+
+    function activateTab(i) {
+      tabs.forEach(function(tab, j) {
+        tab.classList.toggle('active', j === i);
+        tab.setAttribute('aria-selected', j === i ? 'true' : 'false');
+        panels[j].hidden = (j !== i);
+      });
+      resultsSection.scrollTop = 0;
+    }
+
+    function setTabState(index, state, count) {
+      if (!multi) return;
+      var tab = tabs[index];
+      tab.classList.remove('pending');
+      tab.classList.add(state);
+      if (count !== undefined) tab.querySelector('.tab-count').textContent = '(' + count + ')';
+    }
+
+    function placeBlock(block, index) {
+      if (multi) {
+        panels[index].innerHTML = '';
+        panels[index].appendChild(block);
+      } else {
+        resultsSection.appendChild(block);
+      }
+      resultsSection.style.display = 'block';
+    }
+
+    if (multi) {
+      var tabBar = document.createElement('div');
+      tabBar.className = 'results-tabs';
+      tabBar.setAttribute('role', 'tablist');
+      resultsSection.appendChild(tabBar);
+
+      queries.forEach(function(q, i) {
+        var tab = document.createElement('button');
+        tab.type = 'button';
+        tab.className = 'results-tab pending';
+        tab.setAttribute('role', 'tab');
+        tab.innerHTML = '<span class="tab-dot"></span>' + t('query') + ' ' + (i + 1) +
+                        '<span class="tab-count"></span>';
+        tab.addEventListener('click', function() { activateTab(i); });
+        tabBar.appendChild(tab);
+        tabs.push(tab);
+
+        var panel = document.createElement('div');
+        panel.className = 'results-panel';
+        panel.setAttribute('role', 'tabpanel');
+        var pending = document.createElement('div');
+        pending.className = 'results-pending';
+        pending.textContent = t('executing');
+        panel.appendChild(pending);
+        resultsSection.appendChild(panel);
+        panels.push(panel);
+      });
+
+      activateTab(0);
+      resultsSection.style.display = 'block';
+    }
+
     var t0 = performance.now();
 
     var chain = Promise.resolve();
 
     queries.forEach(function(query, index) {
       chain = chain.then(function() {
-        return rpc(query).then(function(rows) {
+        return rpc(applyRowLimit(query)).then(function(rows) {
           var arr = Array.isArray(rows) ? rows : [];
 
           // ── Log succès ──────────────────────────────────
@@ -1056,11 +1232,18 @@ LIMIT 10;"></textarea>
             msg.textContent = t('noRows');
             block.appendChild(msg);
           } else {
-            block.appendChild(renderTable(arr));
+            var shown = (rowLimit > 0 && arr.length > rowLimit) ? arr.slice(0, rowLimit) : arr;
+            block.appendChild(renderTable(shown));
+            if (shown.length < arr.length) {
+              var note = document.createElement('div');
+              note.className = 'results-truncated';
+              note.textContent = t('truncated', { shown: shown.length, total: arr.length });
+              block.appendChild(note);
+            }
           }
 
-          resultsSection.appendChild(block);
-          resultsSection.style.display = 'block';
+          placeBlock(block, index);
+          setTabState(index, 'ok', arr.length);
 
         }).catch(function(err) {
           // ── Log échec ───────────────────────────────────
@@ -1082,8 +1265,8 @@ LIMIT 10;"></textarea>
           errMsg.textContent = err.message;
           errBlock.appendChild(errMsg);
 
-          resultsSection.appendChild(errBlock);
-          resultsSection.style.display = 'block';
+          placeBlock(errBlock, index);
+          setTabState(index, 'err');
         });
       });
     });
@@ -1189,6 +1372,7 @@ LIMIT 10;"></textarea>
 
   /* ── Init ──────────────────────────────────────────────── */
   document.getElementById('course-label').textContent = COURSE_LABEL;
+  onRowLimitChange();   // aligne rowLimit sur la valeur affichée (si le navigateur l'a restaurée)
 
   if (!configured) {
     document.getElementById('config-warning').style.display = 'block';

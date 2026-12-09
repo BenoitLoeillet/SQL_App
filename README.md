@@ -16,6 +16,7 @@ A lightweight, browser-based SQL editor designed for university-level relational
 - [Database Setup (Supabase)](#database-setup-supabase)
 - [Security Model](#security-model)
 - [Frontend Setup](#frontend-setup)
+- [Results Display & Row Limit](#results-display--row-limit)
 - [Project Structure](#project-structure)
 - [Contributing](#contributing)
 - [License](#license)
@@ -39,7 +40,11 @@ The interface allows students to select a practice database, explore its schema,
 - **Multi-schema support** — students can switch between multiple practice databases via a dropdown
 - **Live schema explorer** — tables and columns are dynamically listed to help students navigate the database structure
 - **Read-only enforcement** — only `SELECT` and `WITH` (CTEs) queries are allowed; all DDL and DML is blocked at the database level
-- **Automatic LIMIT** — queries without a `LIMIT` clause automatically get `LIMIT 100` applied, preventing runaway results
+- **Configurable output row limit** — a dropdown just below the editor lets students choose the maximum number of rows returned (100, 500, 1000 or no limit); 100 by default
+- **Server-side LIMIT safeguard** — any query that reaches the database without a `LIMIT` clause still gets `LIMIT 100` applied, preventing runaway results
+- **Tabbed results** — when several queries are run at once, each result opens in its own tab (row count, success/error indicator) instead of being stacked
+- **CSV export** — each result can be downloaded as a UTF-8 CSV file (Excel-compatible)
+- **SQL comments** — `--` line comments can be written anywhere in the editor, with no `;` needed after them: the frontend removes them before sending each query, and the server-side checks ignore them as well
 - **Dynamic `search_path`** — table names can be written without schema prefix (e.g., `SELECT * FROM trips` rather than `SELECT * FROM bikeshare.trips`)
 
 ---
@@ -120,33 +125,47 @@ AS $$
 DECLARE
   result json;
   clean_query text;
+  check_query text;
 BEGIN
   clean_query := trim(query);
 
+  -- Strip -- comments for the security checks only
+  -- btrim with spaces, tabs and line breaks (plain trim only removes spaces)
+  check_query := btrim(regexp_replace(clean_query, '--[^\n]*', '', 'g'), E' \t\r\n');
+
+  -- Empty query after removing comments → return an empty array
+  IF length(check_query) = 0 THEN
+    RETURN '[]'::json;
+  END IF;
+
   -- Only allow SELECT and CTEs
-  IF NOT (lower(clean_query) LIKE 'select%' OR lower(clean_query) LIKE 'with%') THEN
+  IF NOT (lower(check_query) LIKE 'select%' OR lower(check_query) LIKE 'with%') THEN
     RAISE EXCEPTION 'Only SELECT queries are allowed';
   END IF;
 
   -- Block DDL and DML keywords
-  IF lower(clean_query) ~ '\b(insert|update|delete|drop|truncate|alter|grant|revoke)\b' THEN
+  -- \y = word boundary in PostgreSQL regular expressions (\b means "backspace" there)
+  IF lower(check_query) ~ '\y(insert|update|delete|drop|truncate|alter|grant|revoke)\y' THEN
     RAISE EXCEPTION 'Unauthorized query';
   END IF;
 
   -- Block system catalog access
-  IF lower(clean_query) ~ 'information_schema|pg_catalog' THEN
+  IF lower(check_query) ~ 'information_schema|pg_catalog' THEN
     RAISE EXCEPTION 'Access denied';
   END IF;
 
   -- Auto-apply LIMIT if missing
-  IF lower(clean_query) !~ '\blimit\b' THEN
-    clean_query := clean_query || ' LIMIT 100';
+  -- strpos instead of a regex: more reliable for detecting LIMIT (comments ignored)
+  -- line break before LIMIT: a trailing comment cannot swallow it
+  IF strpos(lower(check_query), 'limit') = 0 THEN
+    clean_query := clean_query || E'\nLIMIT 100';
   END IF;
 
   -- Set search_path to selected schema
   EXECUTE 'SET LOCAL search_path TO ' || quote_ident(schema_name) || ', public';
 
-  EXECUTE 'SELECT json_agg(t) FROM (' || clean_query || ') t' INTO result;
+  -- line break before ") t": same protection against a trailing comment
+  EXECUTE 'SELECT json_agg(t) FROM (' || clean_query || E'\n) t' INTO result;
   RETURN COALESCE(result, '[]'::json);
 END;
 $$;
@@ -189,9 +208,9 @@ Ensure the `anon` role has no direct table grants. All access goes through the t
 | Layer | Mechanism | Effect |
 |---|---|---|
 | Query type | `LIKE 'select%'` / `LIKE 'with%'` check | Only SELECT and CTEs accepted |
-| DDL/DML blocking | Regex on reserved keywords | Prevents INSERT, UPDATE, DELETE, DROP, etc. |
+| DDL/DML blocking | Regex on reserved keywords (whole words, `\y` word boundaries) | Prevents INSERT, UPDATE, DELETE, DROP, etc. — column names such as `last_update` are not affected |
 | Catalog access | Regex block on `information_schema` / `pg_catalog` | Students cannot enumerate all schemas or roles |
-| Row safety | Auto-`LIMIT 100` | Prevents accidental full-table scans in results |
+| Row safety | Auto-`LIMIT 100` when the query contains no `limit` | Prevents accidental full-table scans in results (default safeguard — the frontend row-limit dropdown, or a `LIMIT` written by the student, takes precedence; see [Results Display & Row Limit](#results-display--row-limit)) |
 | Schema isolation | `SET LOCAL search_path` per call | Students query the selected schema without prefix |
 | Role permissions | `GRANT EXECUTE … TO anon` only | No direct table read/write via REST API |
 
@@ -221,6 +240,44 @@ const SCHEMAS = ["bikeshare", "boutique", "movies"];
 ```
 
 No build step, no dependencies, no package manager — the file is self-contained.
+
+---
+
+## Results Display & Row Limit
+
+### Tabbed results
+
+Several queries can be written in the editor, separated by `;`. When more than one query is run:
+
+- each query gets its own tab (**Requête 1**, **Requête 2**… / **Query 1**, **Query 2**…), created as soon as the run starts;
+- each tab shows the number of rows returned and a status dot: grey and pulsing while running, green on success, red on error;
+- the tab bar stays visible while scrolling through a long result;
+- each tab keeps its own **Download CSV** button.
+
+A single query is displayed as before, without tabs.
+
+### Output row limit
+
+A dropdown just below the editor — **Lignes max. en sortie** / **Max output rows** — sets the maximum number of rows per query:
+
+| Choice | Sent to the database when the query has no `LIMIT` |
+|---|---|
+| 100 (default) | `… LIMIT 100` |
+| 500 | `… LIMIT 500` |
+| 1000 | `… LIMIT 1000` |
+| Sans limite / No limit | `… LIMIT ALL` (PostgreSQL syntax for "no limit") |
+
+How it works:
+
+1. **Query without `LIMIT`** — the frontend appends the chosen limit before calling `run_student_query`. Because the query then contains `limit`, the server-side auto-`LIMIT 100` is not applied.
+2. **Query with a `LIMIT` written by the student** — the query is sent unchanged, so the student's `LIMIT` is respected. If it returns more rows than the dropdown value, only the first rows are displayed, with a note under the table (e.g. *Showing the first 500 of 2000 rows*).
+3. **CSV export** always contains every row returned by the database, even when the on-screen display is truncated.
+4. **Usage logs** record the query exactly as the student wrote it, without the appended `LIMIT`.
+5. The choice applies to the **next run**; results already on screen are not re-rendered.
+
+The detection mirrors the server rule: any occurrence of the string `limit` in the query (including in a column name such as `credit_limit`) counts as "query has a LIMIT".
+
+> ⚠️ **No limit on large tables.** Some tables hold around 100,000–200,000 rows (`bikeshare.trips`, `movies.tags`, `movies.ratings`). Running `SELECT *` on them with *No limit* can be slow, may hit Supabase's statement timeout, and can make the browser sluggish while rendering the table.
 
 ---
 
